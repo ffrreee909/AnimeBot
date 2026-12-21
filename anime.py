@@ -10,7 +10,7 @@ import unicodedata
 from urllib.parse import urlsplit
 
 import httpx
-from PIL import Image
+from PIL import Image, ImageOps
 from media import frame_quality
 from rate_limit import DailyBudget
 
@@ -264,12 +264,33 @@ async def character_references(client, entry, candidate):
     return references
 
 
+def character_query_images(images):
+    if len(images) == 1:
+        return [(trim_black_bars(images[0]), [0])]
+    queries = []
+    for start in range(0, min(len(images), 12), 4):
+        frame_numbers = list(range(start, min(start + 4, len(images))))
+        if len(frame_numbers) == 1:
+            queries.append((trim_black_bars(images[start]), frame_numbers))
+            continue
+        canvas = Image.new('RGB', (960, 960), 'black')
+        for position, frame_index in enumerate(frame_numbers):
+            with Image.open(BytesIO(trim_black_bars(images[frame_index]))) as frame:
+                tile = ImageOps.contain(frame.convert('RGB'), (480, 480))
+                left = (position % 2) * 480 + (480 - tile.width) // 2
+                top = (position // 2) * 480 + (480 - tile.height) // 2
+                canvas.paste(tile, (left, top))
+        with BytesIO() as output:
+            canvas.save(output, 'JPEG', quality=92)
+            queries.append((output.getvalue(), frame_numbers))
+    return queries
+
+
 async def recognize_character_trace(client, images):
     """Use AnimeTrace independently of scene matching and Gemini."""
     global character_api_retry_after
     if not images or monotonic() < character_api_retry_after:
         return None, []
-    positions = [0] if len(images) == 1 else [int(len(images) * fraction) for fraction in (0.28, 0.65, 0.9)]
     results = {}
     async with character_api_lock:
         if monotonic() < character_api_retry_after:
@@ -281,10 +302,9 @@ async def recognize_character_trace(client, images):
             model = next((item['id'] for item in enabled if item.get('default')), enabled[0]['id'] if enabled else None)
             if not model:
                 return None, []
-            for index in dict.fromkeys(positions):
+            for data, frame_numbers in character_query_images(images):
                 if not character_budget.reserve():
                     break
-                data = trim_black_bars(images[index])
                 response = await client.post('https://api.animetrace.com/v1/search', timeout=20,
                                              data={'model': model, 'is_multi': '1', 'ai_detect': '0'},
                                              files={'file': ('frame.jpg', data, 'image/jpeg')})
@@ -309,7 +329,15 @@ async def recognize_character_trace(client, images):
                     record = results.setdefault(title, {'title': title, 'characters': [], 'frames': set(), 'reliable': 0})
                     if name not in record['characters']:
                         record['characters'].append(name)
-                    record['frames'].add(index)
+                    box = detection.get('box')
+                    if len(frame_numbers) > 1 and isinstance(box, list) and len(box) == 4 and all(isinstance(value, (int, float)) for value in box):
+                        center_x = (box[0] + box[2]) / 2
+                        center_y = (box[1] + box[3]) / 2
+                        panel = int(center_y >= 0.5) * 2 + int(center_x >= 0.5)
+                        if panel < len(frame_numbers):
+                            record['frames'].add(frame_numbers[panel])
+                    else:
+                        record['frames'].add(frame_numbers[0])
                     if detection.get('not_confident') is False and len(candidates) <= 2:
                         record['reliable'] += 1
                 if any(record['reliable'] and (len(record['frames']) >= 2 or len(record['characters']) >= 2)
@@ -320,7 +348,8 @@ async def recognize_character_trace(client, images):
 
     ranked = sorted(results.values(), key=lambda record: (len(record['frames']), len(record['characters']), record['reliable']), reverse=True)
     suggestions = [{'title': record['title'], 'characters': record['characters'][:3]} for record in ranked[:3]]
-    LOG.info('Character search: %d candidate anime', len(suggestions))
+    LOG.info('Character search: %d candidate anime; top evidence %s', len(suggestions),
+             [(record['title'][:100], len(record['frames']), len(record['characters']), record['reliable']) for record in ranked[:3]])
     if not ranked:
         return None, suggestions
     top = ranked[0]

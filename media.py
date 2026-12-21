@@ -109,7 +109,7 @@ async def probe_duration(source):
 
 
 async def sample_video(source, folder, duration):
-    count = min(40, max(6, math.ceil(duration))) if duration else 12
+    count = min(48, max(6, math.ceil(duration * 1.5))) if duration else 12
     fps = count / duration if duration else 1
     process = await asyncio.create_subprocess_exec(
         get_ffmpeg_exe(), '-nostdin', '-v', 'error', '-y', '-protocol_whitelist', 'file',
@@ -145,7 +145,7 @@ def select_frames(images):
         return []
     # Keep an informative first scene. Then prioritize novel images and time coverage.
     selected = [max(candidates[:min(3, len(candidates))], key=lambda item: item[1])]
-    while len(selected) < min(8, len(candidates)):
+    while len(selected) < min(10, len(candidates)):
         remaining = [item for item in candidates if item not in selected]
         def diversity(item):
             novelty = min(signature_distance(item[2], other[2]) for other in selected)
@@ -170,8 +170,9 @@ async def frames(message):
         duration = getattr(media, 'duration', None)
         if hasattr(duration, 'total_seconds'):
             duration = duration.total_seconds()
-        if not duration:
-            duration = await probe_duration(source)
+        # Telegram reports a whole number of seconds; the file metadata is more precise.
+        actual_duration = await probe_duration(source)
+        duration = actual_duration or duration
         if duration and duration > MAX_VIDEO_SECONDS:
             raise ValueError('Видео длиннее трёх минут. Пришли короткий отрывок.')
         duration = duration if duration and math.isfinite(duration) and duration > 0 else None
