@@ -108,6 +108,56 @@ async def probe_duration(source):
     return None
 
 
+async def sample_video(source, folder, duration):
+    count = min(40, max(6, math.ceil(duration))) if duration else 12
+    fps = count / duration if duration else 1
+    process = await asyncio.create_subprocess_exec(
+        get_ffmpeg_exe(), '-nostdin', '-v', 'error', '-y', '-protocol_whitelist', 'file',
+        '-threads', '2', '-i', str(source), '-map', '0:v:0', '-an',
+        '-vf', f'fps={fps:.4f},scale=1000:1000:force_original_aspect_ratio=decrease',
+        '-frames:v', str(count), str(Path(folder) / 'sample-%03d.jpg'),
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        await asyncio.wait_for(process.wait(), timeout=45)
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    return [jpeg(path.read_bytes()) for path in sorted(Path(folder).glob('sample-*.jpg'))]
+
+
+def visual_signature(data):
+    with Image.open(BytesIO(data)) as image:
+        width, height = image.size
+        core = image.crop((width // 10, height // 4, width - width // 10, height - height // 4))
+        return core.convert('RGB').resize((12, 12)).tobytes()
+
+
+def signature_distance(first, second):
+    return sum(abs(a - b) for a, b in zip(first, second)) / (len(first) * 255)
+
+
+def select_frames(images):
+    candidates = [(index, frame_quality(image), visual_signature(image), image) for index, image in enumerate(images)]
+    candidates = [candidate for candidate in candidates if candidate[1] > 0]
+    if not candidates:
+        return []
+    # Keep an informative first scene. Then prioritize novel images and time coverage.
+    selected = [max(candidates[:min(3, len(candidates))], key=lambda item: item[1])]
+    while len(selected) < min(8, len(candidates)):
+        remaining = [item for item in candidates if item not in selected]
+        def diversity(item):
+            novelty = min(signature_distance(item[2], other[2]) for other in selected)
+            time_distance = min(abs(item[0] - other[0]) for other in selected) / max(1, len(images))
+            return novelty * (1 + min(item[1], 3) / 8) + 0.25 * time_distance
+        best = max(remaining, key=diversity)
+        if diversity(best) < 0.045:
+            break
+        selected.append(best)
+    return [item[3] for item in sorted(selected, key=lambda item: item[0])]
+
+
 async def frames(message):
     media, kind = media_type(message, ('photo', 'video', 'video_note', 'animation'))
     if not media:
@@ -124,29 +174,11 @@ async def frames(message):
             duration = await probe_duration(source)
         if duration and duration > MAX_VIDEO_SECONDS:
             raise ValueError('Видео длиннее трёх минут. Пришли короткий отрывок.')
-        if duration and math.isfinite(duration) and duration > 0:
-            sample_count = min(16, max(4, math.ceil(duration / 2)))
-            positions = [duration * (index + 0.15) / sample_count for index in range(sample_count)]
-        else:
-            positions = [0, 1, 2, 4, 6, 9]
-        found = []
-        for index, second in enumerate(positions):
-            target = Path(folder) / f'frame-{index}.jpg'
-            image = await extract_frame(source, target, second)
-            if image:
-                found.append((second, frame_quality(image), image))
+        duration = duration if duration and math.isfinite(duration) and duration > 0 else None
+        found = await sample_video(source, folder, duration)
         if not found:
             raise ValueError('Не получилось извлечь кадры из видео.')
-        # Pick the best frame from each time segment instead of sampling transitions.
-        # Preserve chronological order and keep several distinct parts of the clip.
-        selected = []
-        segment_count = min(6, len(found))
-        for index in range(segment_count):
-            first = index * len(found) // segment_count
-            last = (index + 1) * len(found) // segment_count
-            candidate = max(found[first:last], key=lambda item: item[1])
-            if candidate[1] > 0:
-                selected.append(candidate[2])
+        selected = select_frames(found)
         if not selected:
             raise ValueError('В ролике нет достаточно чётких кадров. Пришли другой фрагмент.')
         return selected

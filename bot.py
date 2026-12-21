@@ -8,7 +8,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOpti
 from telegram.error import TelegramError
 from telegram.ext import Application, CommandHandler, MessageHandler, filters
 
-from anime import SearchLimitReached, find_anime, recognize_with_ai
+from anime import SearchLimitReached, find_anime, recognize_character_trace, recognize_with_ai
 from media import frames, media_type
 from rate_limit import RateLimit
 
@@ -16,7 +16,7 @@ from rate_limit import RateLimit
 LOG = logging.getLogger('animebot')
 HELP = ('🎬 Пришли скриншот аниме или короткое видео до 20 МБ.\n'
         'Я найду название, дату выхода, рейтинг AniList и номер серии, если она известна.\n\n'
-        'Для поиска кадры отправляются в сервис trace.moe.')
+        'Для поиска кадры отправляются в сервисы trace.moe и AnimeTrace.')
 requests = RateLimit(per_user=4, total=30)
 active = set()
 MAX_ACTIVE = 2
@@ -38,13 +38,19 @@ async def recognize(message):
             try:
                 match = await find_anime(client, images, require_consensus=media_kind != 'photo')
             except (httpx.HTTPError, SearchLimitReached):
-                if not api_key:
-                    raise
+                match = None
+            suggestions = []
+            if match is None:
+                await message.reply_text('🔍 Ищу персонажей…')
+                try:
+                    match, suggestions = await recognize_character_trace(client, images)
+                except (httpx.HTTPError, ValueError) as error:
+                    LOG.info('Character catalog temporarily unavailable (%s)', type(error).__name__)
                 match = None
             if match is None and api_key:
                 await message.reply_text('🔍 Проверяю по персонажам и изображению…')
                 try:
-                    match = await recognize_with_ai(client, images, api_key)
+                    match = await recognize_with_ai(client, images, api_key, suggestions)
                 except SearchLimitReached as error:
                     await message.reply_text(str(error))
                     return
