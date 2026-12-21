@@ -1,4 +1,4 @@
-import asyncio
+import hashlib
 import logging
 import os
 import signal
@@ -101,7 +101,20 @@ def main():
         logging.getLogger(logger).setLevel(logging.CRITICAL)
     stop_signals = None if os.name == 'nt' else (signal.SIGINT, signal.SIGTERM)
     try:
-        build_application(token).run_polling(allowed_updates=['message'], stop_signals=stop_signals)
+        application = build_application(token)
+        external_url = os.environ.get('RENDER_EXTERNAL_URL', '').rstrip('/')
+        if external_url:
+            secret = os.environ.get('TELEGRAM_WEBHOOK_SECRET', '').strip()
+            if not secret:
+                raise SystemExit('Укажи TELEGRAM_WEBHOOK_SECRET в переменных окружения.')
+            application.run_webhook(
+                listen='0.0.0.0', port=int(os.environ.get('PORT', '10000')),
+                url_path='telegram', webhook_url=external_url + '/telegram',
+                secret_token=hashlib.sha256(secret.encode()).hexdigest(),
+                allowed_updates=['message'], stop_signals=stop_signals, max_connections=10,
+            )
+        else:
+            application.run_polling(allowed_updates=['message'], stop_signals=stop_signals)
     except TelegramError as error:
         LOG.error('Не удалось подключиться к Telegram (%s).', type(error).__name__)
         raise SystemExit(1) from None
