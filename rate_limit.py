@@ -35,3 +35,23 @@ class RateLimit:
         self.recent_users.move_to_end(user_id)
         self.recent_requests.append(now)
         return True
+
+
+class DailyBudget:
+    """A rolling daily safety budget for external calls in one running instance."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.entries = deque()
+        self.used = 0
+
+    def reserve(self, cost=1):
+        now = monotonic()
+        while self.entries and self.entries[0][0] <= now - 86400:
+            _, expired_cost = self.entries.popleft()
+            self.used -= expired_cost
+        if self.used + cost > self.limit:
+            return False
+        self.entries.append((now, cost))
+        self.used += cost
+        return True

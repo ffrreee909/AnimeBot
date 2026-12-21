@@ -8,8 +8,8 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOpti
 from telegram.error import TelegramError
 from telegram.ext import Application, CommandHandler, MessageHandler, filters
 
-from anime import find_anime, recognize_with_ai
-from media import frames
+from anime import SearchLimitReached, find_anime, recognize_with_ai
+from media import frames, media_type
 from rate_limit import RateLimit
 
 
@@ -32,11 +32,12 @@ async def recognize(message):
     await message.reply_text('🔎 Ищу аниме…')
     try:
         images = await frames(message)
+        _, media_kind = media_type(message, ('photo', 'video', 'video_note', 'animation'))
         async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
             api_key = os.environ.get('GEMINI_API_KEY', '').strip()
             try:
-                match = await find_anime(client, images)
-            except httpx.HTTPError:
+                match = await find_anime(client, images, require_consensus=media_kind != 'photo')
+            except (httpx.HTTPError, SearchLimitReached):
                 if not api_key:
                     raise
                 match = None
@@ -44,6 +45,9 @@ async def recognize(message):
                 await message.reply_text('🔍 Проверяю по персонажам и изображению…')
                 try:
                     match = await recognize_with_ai(client, images, api_key)
+                except SearchLimitReached as error:
+                    await message.reply_text(str(error))
+                    return
                 except httpx.HTTPError as error:
                     LOG.warning('AI fallback failed (%s)', type(error).__name__)
                     await message.reply_text('Распознавание по персонажам временно недоступно.')
