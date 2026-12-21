@@ -81,6 +81,8 @@ class AnimeMatch:
             character = f'👤 Персонаж: {self.character}\n' if self.character else ''
             if self.source == 'AnimeTrace':
                 return common + character + '\nПоиск по персонажам: AnimeTrace, данные подтверждены в AniList. Точная сцена не определена.'
+            if self.source == 'AnimeTrace single':
+                return common + character + '\nНайдено уверенное совпадение по одному персонажу в AnimeTrace. Его принадлежность к аниме проверена в AniList. Точная сцена не подтверждена.'
             return common + character + '\nСовпадение персонажа проверено ИИ по каталогу AniList. Точная сцена не подтверждена.'
         return (common +
                 f'📺 Серия: {self.episode if self.episode is not None else "не определена"}\n'
@@ -161,7 +163,7 @@ async def gemini_json(client, api_key, content, model):
                                  headers={'x-goog-api-key': api_key, 'Api-Revision': '2026-05-20'},
                                  json={'model': model, 'input': content, 'store': False,
                                        'generation_config': {'max_output_tokens': 2200, 'thinking_level': 'low'}},
-                                 timeout=85)
+                                 timeout=40)
     response.raise_for_status()
     parts = [p.get('text', '') for step in response.json().get('steps', [])
              if step.get('type') == 'model_output' for p in step.get('content', []) if p.get('type') == 'text']
@@ -354,8 +356,10 @@ async def recognize_character_trace(client, images):
         return None, suggestions
     top = ranked[0]
     strong = top['reliable'] and (len(top['frames']) >= 2 or len(top['characters']) >= 2)
-    if not strong or (len(ranked) > 1 and len(ranked[1]['frames']) >= len(top['frames'])
-                      and len(ranked[1]['characters']) >= len(top['characters'])):
+    unique_reliable = bool(top['reliable']) and all(not candidate['reliable'] for candidate in ranked[1:])
+    competing = any(candidate['reliable'] and len(candidate['frames']) >= len(top['frames'])
+                    and len(candidate['characters']) >= len(top['characters']) for candidate in ranked[1:])
+    if not (strong or unique_reliable) or competing:
         return None, suggestions
     entry = await catalog_title(client, top) or await catalog_character_series(client, top)
     if not entry:
@@ -370,7 +374,7 @@ async def recognize_character_trace(client, images):
                       title=titles.get('english') or titles.get('romaji') or titles.get('native') or top['title'],
                       release=release_date(entry.get('startDate')), rating=entry.get('averageScore'),
                       episodes=entry.get('episodes'), mal_id=entry.get('idMal'),
-                      character=', '.join(confirmed), source='AnimeTrace'), suggestions
+                      character=', '.join(confirmed), source='AnimeTrace' if strong else 'AnimeTrace single'), suggestions
 
 
 async def recognize_with_ai(client, images, api_key, suggestions=None):
@@ -388,8 +392,9 @@ async def recognize_with_ai(client, images, api_key, suggestions=None):
     content = [{'type': 'text', 'text': instruction}, *(image_part(image) for image in images)]
     try:
         candidates = await gemini_json(client, api_key, content, model)
-    except httpx.HTTPStatusError as error:
-        if model != 'gemini-3.8-flash' or error.response.status_code not in (404, 503):
+    except (httpx.HTTPStatusError, httpx.TimeoutException) as error:
+        if model != 'gemini-3.8-flash' or (isinstance(error, httpx.HTTPStatusError)
+                                           and error.response.status_code not in (404, 503)):
             raise
         model = 'gemini-3.5-flash-lite'
         candidates = await gemini_json(client, api_key, content, model)
