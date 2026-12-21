@@ -79,7 +79,7 @@ async def frames(message):
         duration = getattr(media, 'duration', None)
         if hasattr(duration, 'total_seconds'):
             duration = duration.total_seconds()
-        positions = [duration * fraction for fraction in (0.2, 0.5, 0.8)] if duration else [0, 2, 5]
+        positions = [duration * fraction for fraction in (0.15, 0.40, 0.65, 0.90)] if duration else [0, 2, 5, 9]
         found = []
         for index, second in enumerate(positions):
             target = Path(folder) / f'frame-{index}.jpg'

@@ -8,7 +8,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOpti
 from telegram.error import TelegramError
 from telegram.ext import Application, CommandHandler, MessageHandler, filters
 
-from anime import find_anime
+from anime import find_anime, recognize_with_ai
 from media import frames
 from rate_limit import RateLimit
 
@@ -23,7 +23,9 @@ MAX_ACTIVE = 2
 
 
 async def start(update, context):
-    await update.effective_message.reply_text(HELP)
+    extra = ('\nЕсли поиск сцен не найдёт совпадения, кадры могут быть переданы Google Gemini '
+             'для распознавания персонажей.') if os.environ.get('GEMINI_API_KEY') else ''
+    await update.effective_message.reply_text(HELP + extra)
 
 
 async def recognize(message):
@@ -31,9 +33,25 @@ async def recognize(message):
     try:
         images = await frames(message)
         async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
-            match = await find_anime(client, images)
+            api_key = os.environ.get('GEMINI_API_KEY', '').strip()
+            try:
+                match = await find_anime(client, images)
+            except httpx.HTTPError:
+                if not api_key:
+                    raise
+                match = None
+            if match is None and api_key:
+                await message.reply_text('🔍 Проверяю по персонажам и изображению…')
+                try:
+                    match = await recognize_with_ai(client, images, api_key)
+                except httpx.HTTPError as error:
+                    LOG.warning('AI fallback failed (%s)', type(error).__name__)
+                    await message.reply_text('Распознавание по персонажам временно недоступно.')
+                    return
         if not match:
-            await message.reply_text('Надёжного совпадения нет. Пришли другой кадр без рамок или надписей.')
+            await message.reply_text('Совпадение со сценой не найдено. Пришли другой кадр из аниме. '
+                                     'Если это фан-арт, портрет персонажа или сильно обработанный эдит, '
+                                     'поиску сцен может не хватить исходных деталей.')
             return
         buttons = [InlineKeyboardButton('AniList', url=f'https://anilist.co/anime/{match.anime_id}')]
         if match.mal_id:
