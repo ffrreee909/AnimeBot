@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import logging
 import os
@@ -5,7 +6,7 @@ import signal
 
 import httpx
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
-from telegram.error import TelegramError
+from telegram.error import NetworkError, TelegramError
 from telegram.ext import Application, CommandHandler, MessageHandler, filters
 
 from anime import SearchLimitReached, find_anime, recognize_character_trace, recognize_with_ai
@@ -20,66 +21,91 @@ HELP = ('🎬 Пришли скриншот аниме или короткое �
 requests = RateLimit(per_user=4, total=30)
 active = set()
 MAX_ACTIVE = 2
+PHOTO_DEADLINE = 95
+VIDEO_DEADLINE = 180
+
+
+async def reply(message, text, **kwargs):
+    try:
+        return await message.reply_text(text, **kwargs)
+    except NetworkError:
+        LOG.warning('Telegram reply failed temporarily; retrying')
+        await asyncio.sleep(1)
+        return await message.reply_text(text, **kwargs)
 
 
 async def start(update, context):
+    LOG.info('Telegram start/help received')
     extra = ('\nЕсли поиск сцен не найдёт совпадения, кадры могут быть переданы Google Gemini '
              'для распознавания персонажей.') if os.environ.get('GEMINI_API_KEY') else ''
-    await update.effective_message.reply_text(HELP + extra)
+    await reply(update.effective_message, HELP + extra)
 
 
 async def recognize(message):
-    await message.reply_text('🔎 Ищу аниме…')
     try:
-        images = await frames(message)
+        await reply(message, '🔎 Ищу аниме…')
         _, media_kind = media_type(message, ('photo', 'video', 'video_note', 'animation'))
+        photo = media_kind == 'photo'
+        images = await frames(message)
         async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
             api_key = os.environ.get('GEMINI_API_KEY', '').strip()
             try:
-                match = await find_anime(client, images, require_consensus=media_kind != 'photo')
-            except (httpx.HTTPError, SearchLimitReached):
+                match = await asyncio.wait_for(
+                    find_anime(client, images, require_consensus=not photo),
+                    timeout=15 if photo else 45,
+                )
+            except (httpx.HTTPError, SearchLimitReached, TimeoutError) as error:
+                LOG.info('Scene search ended (%s)', type(error).__name__)
                 match = None
             suggestions = []
             if match is None:
-                await message.reply_text('🔍 Ищу персонажей…')
+                await reply(message, '🔍 Ищу персонажей…')
                 try:
-                    match, suggestions = await recognize_character_trace(client, images)
-                except (httpx.HTTPError, ValueError) as error:
+                    match, suggestions = await asyncio.wait_for(
+                        recognize_character_trace(client, images), timeout=20 if photo else 45,
+                    )
+                except (httpx.HTTPError, ValueError, TimeoutError) as error:
                     LOG.info('Character catalog temporarily unavailable (%s)', type(error).__name__)
                     match = None
             if match is None and api_key:
-                await message.reply_text('🔍 Проверяю по персонажам и изображению…')
+                await reply(message, '🔍 Проверяю по персонажам и изображению…')
                 try:
-                    match = await recognize_with_ai(client, images, api_key, suggestions)
+                    match = await asyncio.wait_for(
+                        recognize_with_ai(client, images, api_key, suggestions), timeout=50 if photo else 85,
+                    )
+                except TimeoutError:
+                    LOG.warning('AI verification exceeded its time budget')
+                    await reply(message, 'Поиск занял слишком много времени. Не удалось подтвердить аниме. Попробуй другой кадр.')
+                    return
                 except SearchLimitReached as error:
-                    await message.reply_text(str(error))
+                    await reply(message, str(error))
                     return
                 except httpx.HTTPError as error:
                     status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
                     LOG.warning('AI fallback failed (%s, status=%s)', type(error).__name__, status)
-                    await message.reply_text('Распознавание по персонажам временно недоступно.')
+                    await reply(message, 'Распознавание по персонажам временно недоступно.')
                     return
         if not match:
-            await message.reply_text('Совпадение со сценой не найдено. Пришли другой кадр из аниме. '
+            await reply(message, 'Совпадение со сценой не найдено. Пришли другой кадр из аниме. '
                                      'Если это фан-арт, портрет персонажа или сильно обработанный эдит, '
                                      'поиску сцен может не хватить исходных деталей.')
             return
         buttons = [InlineKeyboardButton('AniList', url=f'https://anilist.co/anime/{match.anime_id}')]
         if match.mal_id:
             buttons.append(InlineKeyboardButton('MyAnimeList', url=f'https://myanimelist.net/anime/{match.mal_id}'))
-        await message.reply_text(match.message(), reply_markup=InlineKeyboardMarkup([buttons]),
+        await reply(message, match.message(), reply_markup=InlineKeyboardMarkup([buttons]),
                                  link_preview_options=LinkPreviewOptions(is_disabled=True))
     except httpx.HTTPStatusError as error:
         LOG.warning('Anime service returned %s', error.response.status_code)
         if error.response.status_code == 429:
-            await message.reply_text('Лимит поискового сервиса временно исчерпан. Попробуй позже.')
+            await reply(message, 'Лимит поискового сервиса временно исчерпан. Попробуй позже.')
         else:
-            await message.reply_text('Поисковый сервис временно недоступен. Попробуй позже.')
+            await reply(message, 'Поисковый сервис временно недоступен. Попробуй позже.')
     except ValueError as error:
-        await message.reply_text(str(error) if type(error) is ValueError else 'Не удалось обработать файл или ответ сервиса.')
+        await reply(message, str(error) if type(error) is ValueError else 'Не удалось обработать файл или ответ сервиса.')
     except (httpx.HTTPError, OSError, TimeoutError, TelegramError) as error:
         LOG.warning('Recognition failed (%s)', type(error).__name__)
-        await message.reply_text('Не удалось завершить поиск. Попробуй другое фото или короткий MP4.')
+        await reply(message, 'Не удалось завершить поиск. Попробуй другое фото или короткий MP4.')
 
 
 async def handle(update, context):
@@ -88,20 +114,28 @@ async def handle(update, context):
     if not user or user.is_bot:
         return
     if not requests.allow(user.id):
-        await message.reply_text('Слишком много запросов. Подожди немного.')
+        await reply(message, 'Слишком много запросов. Подожди немного.')
         return
     if user.id in active:
-        await message.reply_text('Предыдущее видео или фото ещё обрабатывается.')
+        await reply(message, 'Предыдущее видео или фото ещё обрабатывается.')
         return
     if len(active) >= MAX_ACTIVE:
-        await message.reply_text('Сейчас бот занят. Попробуй немного позже.')
+        await reply(message, 'Сейчас бот занят. Попробуй немного позже.')
         return
     active.add(user.id)
+    _, kind = media_type(message, ('photo', 'video', 'video_note', 'animation'))
+    LOG.info('Telegram recognition received (%s)', kind or 'unknown')
+
     async def process():
         try:
-            await recognize(message)
+            await asyncio.wait_for(recognize(message),
+                                   timeout=PHOTO_DEADLINE if kind == 'photo' else VIDEO_DEADLINE)
+        except TimeoutError:
+            LOG.warning('Recognition deadline reached (%s)', kind)
+            await reply(message, 'Поиск занял слишком много времени. Попробуй отправить другой кадр или короткое видео.')
         finally:
             active.discard(user.id)
+            LOG.info('Telegram recognition finished (%s)', kind or 'unknown')
     context.application.create_task(process(), update=update)
 
 
@@ -109,8 +143,20 @@ async def log_error(update, context):
     LOG.error('Telegram update failed (%s)', type(context.error).__name__)
 
 
+async def check_telegram_connection(application):
+    try:
+        info = await application.bot.get_webhook_info(read_timeout=10, connect_timeout=10)
+        LOG.info('Telegram connection established; pending updates: %d; webhook configured: %s',
+                 info.pending_update_count, bool(info.url))
+        if info.last_error_date:
+            LOG.info('Telegram reported a previous webhook delivery error')
+    except TelegramError as error:
+        LOG.warning('Telegram connection check unavailable (%s)', type(error).__name__)
+
+
 def build_application(token):
-    application = Application.builder().token(token).connect_timeout(15).read_timeout(30).build()
+    application = (Application.builder().token(token).connect_timeout(15).read_timeout(20)
+                   .post_init(check_telegram_connection).build())
     private = filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE
     application.add_handler(CommandHandler('start', start, filters=private))
     application.add_handler(CommandHandler('help', start, filters=private))
