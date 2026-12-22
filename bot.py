@@ -46,7 +46,7 @@ async def recognize(message):
                     match, suggestions = await recognize_character_trace(client, images)
                 except (httpx.HTTPError, ValueError) as error:
                     LOG.info('Character catalog temporarily unavailable (%s)', type(error).__name__)
-                match = None
+                    match = None
             if match is None and api_key:
                 await message.reply_text('🔍 Проверяю по персонажам и изображению…')
                 try:
@@ -55,7 +55,8 @@ async def recognize(message):
                     await message.reply_text(str(error))
                     return
                 except httpx.HTTPError as error:
-                    LOG.warning('AI fallback failed (%s)', type(error).__name__)
+                    status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
+                    LOG.warning('AI fallback failed (%s, status=%s)', type(error).__name__, status)
                     await message.reply_text('Распознавание по персонажам временно недоступно.')
                     return
         if not match:
