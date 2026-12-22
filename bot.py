@@ -110,7 +110,7 @@ async def log_error(update, context):
 
 
 def build_application(token):
-    application = Application.builder().token(token).build()
+    application = Application.builder().token(token).connect_timeout(15).read_timeout(30).build()
     private = filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE
     application.add_handler(CommandHandler('start', start, filters=private))
     application.add_handler(CommandHandler('help', start, filters=private))
@@ -141,9 +141,11 @@ def main():
                 url_path='telegram', webhook_url=external_url + '/telegram',
                 secret_token=hashlib.sha256(secret.encode()).hexdigest(),
                 allowed_updates=['message'], stop_signals=stop_signals, max_connections=10,
+                bootstrap_retries=3,
             )
         else:
-            application.run_polling(allowed_updates=['message'], stop_signals=stop_signals)
+            application.run_polling(allowed_updates=['message'], stop_signals=stop_signals,
+                                    bootstrap_retries=3)
     except TelegramError as error:
         LOG.error('Не удалось подключиться к Telegram (%s).', type(error).__name__)
         raise SystemExit(1) from None
