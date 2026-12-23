@@ -12,6 +12,7 @@ from telegram.ext import Application, CommandHandler, MessageHandler, filters
 from anime import SearchLimitReached, find_anime, recognize_character_trace, recognize_with_ai
 from media import frames, media_type
 from rate_limit import RateLimit
+from user_stats import UserStats, owner_keyboard
 
 
 LOG = logging.getLogger('animebot')
@@ -31,6 +32,8 @@ VIDEO_DEADLINE = 180
 
 
 async def reply(message, text, **kwargs):
+    if kwargs.get('reply_markup') is CONTROL_KEYBOARD:
+        kwargs['reply_markup'] = owner_keyboard(message.chat_id, CONTROL_KEYBOARD)
     try:
         return await message.reply_text(text, **kwargs)
     except NetworkError:
@@ -198,6 +201,7 @@ async def check_telegram_connection(application):
 def build_application(token):
     application = (Application.builder().token(token).connect_timeout(15).read_timeout(20)
                    .post_init(check_telegram_connection).build())
+    UserStats("AnimeBot").install_ptb(application)
     private = filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE
     application.add_handler(CommandHandler('start', start, filters=private))
     application.add_handler(CommandHandler('help', show_help, filters=private))
