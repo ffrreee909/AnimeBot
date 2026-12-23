@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, patch
 from telegram.error import NetworkError
 
 from anime import AnimeMatch
-from bot import active, handle, recognize, reply
+from bot import START_BUTTON, active, handle, recognize, reply, start, stop
 
 
 class RecognitionTests(unittest.IsolatedAsyncioTestCase):
@@ -58,7 +58,7 @@ class RecognitionTests(unittest.IsolatedAsyncioTestCase):
         async def slow_recognition(message):
             await asyncio.sleep(10)
 
-        context = SimpleNamespace(application=SimpleNamespace(create_task=create_task))
+        context = SimpleNamespace(application=SimpleNamespace(create_task=create_task), user_data={})
         with patch('bot.media_type', return_value=(None, 'photo')), \
                 patch('bot.PHOTO_DEADLINE', 0.01), \
                 patch('bot.recognize', new=slow_recognition):
@@ -86,3 +86,31 @@ class RecognitionTests(unittest.IsolatedAsyncioTestCase):
         with patch('bot.asyncio.sleep', new=AsyncMock()):
             self.assertEqual(await reply(message, 'done'), 'sent')
         self.assertEqual(message.reply_text.await_count, 2)
+
+    async def test_stop_cancels_job_and_start_resumes(self):
+        message = AsyncMock()
+        message.text = START_BUTTON
+        user = SimpleNamespace(id=890124, is_bot=False)
+        update = SimpleNamespace(effective_message=message, effective_user=user)
+        tasks = []
+        def create_task(coro, **kwargs):
+            task = asyncio.create_task(coro)
+            tasks.append(task)
+            return task
+        context = SimpleNamespace(application=SimpleNamespace(create_task=create_task), user_data={})
+        async def slow_recognition(message):
+            await asyncio.sleep(10)
+        with patch('bot.media_type', return_value=(None, 'photo')), \
+                patch('bot.recognize', new=slow_recognition):
+            await handle(update, context)
+            await stop(update, context)
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self.assertNotIn(user.id, active)
+            await handle(update, context)
+            self.assertEqual(len(tasks), 1)
+            await start(update, context)
+            self.assertFalse(context.user_data['paused'])
+            await handle(update, context)
+            self.assertEqual(len(tasks), 2)
+            tasks[-1].cancel()
+            await asyncio.gather(tasks[-1], return_exceptions=True)

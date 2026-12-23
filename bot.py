@@ -5,7 +5,7 @@ import os
 import signal
 
 import httpx
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, ReplyKeyboardMarkup
 from telegram.error import NetworkError, TelegramError
 from telegram.ext import Application, CommandHandler, MessageHandler, filters
 
@@ -20,6 +20,11 @@ HELP = ('🎬 Пришли скриншот аниме или короткое �
         'Для поиска кадры отправляются в сервисы trace.moe и AnimeTrace.')
 requests = RateLimit(per_user=4, total=30)
 active = set()
+jobs = {}
+control_limit = RateLimit(per_user=6, total=60)
+START_BUTTON = "▶️ Старт"
+STOP_BUTTON = "⏹ Стоп"
+CONTROL_KEYBOARD = ReplyKeyboardMarkup([[START_BUTTON, STOP_BUTTON]], resize_keyboard=True, is_persistent=True)
 MAX_ACTIVE = 2
 PHOTO_DEADLINE = 95
 VIDEO_DEADLINE = 180
@@ -35,10 +40,35 @@ async def reply(message, text, **kwargs):
 
 
 async def start(update, context):
+    context.user_data['paused'] = False
+    if not control_limit.allow(update.effective_user.id):
+        return
+    if update.effective_message.text == START_BUTTON:
+        await reply(update.effective_message, 'Бот активен.', reply_markup=CONTROL_KEYBOARD)
+        return
+    await show_help(update, context)
+
+
+async def stop(update, context):
+    context.user_data['paused'] = True
+    task = jobs.get(update.effective_user.id)
+    if task is not None and not task.done():
+        task.cancel()
+    if not control_limit.allow(update.effective_user.id):
+        return
+    await reply(update.effective_message, 'Бот на паузе. Нажми «Старт», чтобы продолжить.',
+                reply_markup=CONTROL_KEYBOARD)
+
+
+async def show_help(update, context):
+    if context.user_data.get('paused'):
+        await reply(update.effective_message, 'Бот на паузе. Нажми «Старт», чтобы продолжить.',
+                    reply_markup=CONTROL_KEYBOARD)
+        return
     LOG.info('Telegram start/help received')
     extra = ('\nЕсли поиск сцен не найдёт совпадения, кадры могут быть переданы Google Gemini '
              'для распознавания персонажей.') if os.environ.get('GEMINI_API_KEY') else ''
-    await reply(update.effective_message, HELP + extra)
+    await reply(update.effective_message, HELP + extra, reply_markup=CONTROL_KEYBOARD)
 
 
 async def recognize(message):
@@ -116,6 +146,10 @@ async def handle(update, context):
     if not requests.allow(user.id):
         await reply(message, 'Слишком много запросов. Подожди немного.')
         return
+    if context.user_data.get('paused'):
+        await reply(message, 'Бот на паузе. Нажми «Старт», чтобы продолжить.',
+                    reply_markup=CONTROL_KEYBOARD)
+        return
     if user.id in active:
         await reply(message, 'Предыдущее видео или фото ещё обрабатывается.')
         return
@@ -134,9 +168,16 @@ async def handle(update, context):
             LOG.warning('Recognition deadline reached (%s)', kind)
             await reply(message, 'Поиск занял слишком много времени. Попробуй отправить другой кадр или короткое видео.')
         finally:
-            active.discard(user.id)
             LOG.info('Telegram recognition finished (%s)', kind or 'unknown')
-    context.application.create_task(process(), update=update)
+    task = context.application.create_task(process(), update=update)
+    jobs[user.id] = task
+
+    def release(done):
+        if jobs.get(user.id) is done:
+            jobs.pop(user.id, None)
+            active.discard(user.id)
+
+    task.add_done_callback(release)
 
 
 async def log_error(update, context):
@@ -159,10 +200,13 @@ def build_application(token):
                    .post_init(check_telegram_connection).build())
     private = filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE
     application.add_handler(CommandHandler('start', start, filters=private))
-    application.add_handler(CommandHandler('help', start, filters=private))
+    application.add_handler(CommandHandler('help', show_help, filters=private))
+    application.add_handler(CommandHandler('stop', stop, filters=private))
+    application.add_handler(MessageHandler(private & filters.Text([START_BUTTON]), start))
+    application.add_handler(MessageHandler(private & filters.Text([STOP_BUTTON]), stop))
     application.add_handler(MessageHandler(private & (filters.PHOTO | filters.VIDEO | filters.VIDEO_NOTE |
                                                       filters.ANIMATION | filters.Document.ALL), handle))
-    application.add_handler(MessageHandler(private & ~filters.COMMAND, start))
+    application.add_handler(MessageHandler(private & ~filters.COMMAND, show_help))
     application.add_error_handler(log_error)
     return application
 
